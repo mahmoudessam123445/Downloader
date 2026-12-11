@@ -1,0 +1,96 @@
+name: dl
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: video url
+        required: true
+      fmt:
+        description: mp4 or mp3
+        required: true
+        default: mp4
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dl
+  cancel-in-progress: false
+
+jobs:
+  dl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: setup
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install -q --upgrade yt-dlp
+
+      - name: download
+        env:
+          VID: ${{ inputs.url }}
+          FMT: ${{ inputs.fmt }}
+        run: |
+          set -e
+          mkdir -p downloads
+          if [ "$FMT" = "mp3" ]; then
+            yt-dlp -x --audio-format mp3 --audio-quality 0 --restrict-filenames \
+              -o "downloads/%(title).80s.%(ext)s" "$VID"
+          else
+            yt-dlp -f "bv*+ba/b" --merge-output-format mp4 --restrict-filenames \
+              -o "downloads/%(title).80s.%(ext)s" "$VID"
+          fi
+
+      - name: index
+        run: |
+          python3 - <<'PY'
+          import os, json, time
+
+          d = "downloads"
+          os.makedirs(d, exist_ok=True)
+          names = [f for f in os.listdir(d) if f not in ("latest.json", "list.json")]
+          names.sort(key=lambda f: os.path.getmtime(os.path.join(d, f)), reverse=True)
+
+          newest = names[0] if names else None
+          if newest:
+              big = os.path.getsize(os.path.join(d, newest))
+              if big > 95 * 1024 * 1024:
+                  print("TOO BIG: %.1f MB" % (big / 1048576.0))
+                  raise SystemExit("الملف أكبر من 95 ميجا، GitHub بيرفضه. جرّب MP3 أو فيديو أقصر.")
+
+          for old in names[3:]:
+              os.remove(os.path.join(d, old))
+          names = names[:3]
+
+          def size(p):
+              n = float(os.path.getsize(p))
+              for u in ("B", "KB", "MB", "GB"):
+                  if n < 1024 or u == "GB":
+                      return ("%d %s" % (n, u)) if u == "B" else ("%.1f %s" % (n, u))
+                  n /= 1024.0
+
+          items = [{"name": f, "size": size(os.path.join(d, f))} for f in names]
+          json.dump({"files": items}, open(os.path.join(d, "list.json"), "w"), ensure_ascii=False)
+          if items:
+              json.dump({"file": items[0]["name"], "size": items[0]["size"], "ts": int(time.time())},
+                        open(os.path.join(d, "latest.json"), "w"), ensure_ascii=False)
+          print(items)
+          PY
+
+      - name: publish
+        run: |
+          git config user.name "dl-bot"
+          git config user.email "dl-bot@users.noreply.github.com"
+          git add -A downloads
+          git commit -m "new file" || exit 0
+          git pull --rebase --autostash origin main || true
+          git push
